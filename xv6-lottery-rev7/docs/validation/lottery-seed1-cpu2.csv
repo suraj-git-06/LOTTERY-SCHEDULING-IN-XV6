@@ -1,0 +1,7 @@
+scenario,policy,seed,cpus,pid,tickets,dispatches,actual_bp,expected_bp
+equal,LOTTERY,1,2,10,1,55,2750,3333
+equal,LOTTERY,1,2,11,1,74,3700,3333
+equal,LOTTERY,1,2,12,1,71,3550,3333
+weighted,LOTTERY,1,2,14,10,33,1650,1666
+weighted,LOTTERY,1,2,15,20,69,3450,3333
+weighted,LOTTERY,1,2,16,30,98,4900,5000

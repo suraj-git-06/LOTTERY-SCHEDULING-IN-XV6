@@ -1,0 +1,24 @@
+#ifndef XV6_SCHEDPOLICY_H
+#define XV6_SCHEDPOLICY_H
+#define SCHED_RR 1
+#define SCHED_LOTTERY 2
+#define SCHED_PRIORITY 3
+#ifndef SCHED_POLICY
+#define SCHED_POLICY SCHED_LOTTERY
+#endif
+#ifndef LOTTERY_SEED
+#define LOTTERY_SEED 1
+#endif
+#define DEFAULT_TICKETS 1
+#define DEFAULT_PRIORITY 1
+#define MAX_PRIORITY 100
+#if SCHED_POLICY == SCHED_LOTTERY
+#define SCHED_NAME "LOTTERY"
+#elif SCHED_POLICY == SCHED_RR
+#define SCHED_NAME "RR"
+#elif SCHED_POLICY == SCHED_PRIORITY
+#define SCHED_NAME "PRIORITY"
+#else
+#error Unknown scheduler policy
+#endif
+#endif

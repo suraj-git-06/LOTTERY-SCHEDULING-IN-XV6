@@ -1,0 +1,1984 @@
+diff --git a/.gitignore b/.gitignore
+index 3e2c9de..737b2a6 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -14,3 +14,10 @@ kernel
+ kernelmemfs
+ mkfs
+ .gdbinit
++
++.build-config-*
++docs/doxygen/
++tests/rng_test
++results/*.log
++results/*.csv
++__pycache__/
+diff --git a/Doxyfile.xv6 b/Doxyfile.xv6
+new file mode 100644
+index 0000000..e61c714
+--- /dev/null
++++ b/Doxyfile.xv6
+@@ -0,0 +1,21 @@
++PROJECT_NAME = "xv6-rev7 Lottery Scheduler"
++OUTPUT_DIRECTORY = docs/doxygen
++INPUT = .
++FILE_PATTERNS = *.c *.h *.md
++RECURSIVE = NO
++OPTIMIZE_OUTPUT_FOR_C = YES
++EXTRACT_ALL = YES
++EXTRACT_STATIC = YES
++GENERATE_HTML = YES
++HTML_OUTPUT = html
++GENERATE_LATEX = NO
++SOURCE_BROWSER = YES
++INLINE_SOURCES = YES
++REFERENCES_RELATION = YES
++REFERENCED_BY_RELATION = YES
++HAVE_DOT = YES
++CALL_GRAPH = YES
++CALLER_GRAPH = YES
++WARN_IF_UNDOCUMENTED = NO
++QUIET = YES
++USE_MDFILE_AS_MAINPAGE = README.md
+diff --git a/Makefile b/Makefile
+index ffb085f..ba01fab 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1,3 +1,11 @@
++.DEFAULT_GOAL := xv6.img
++SCHED ?= LOTTERY
++SEED ?= 1
++ifeq ($(filter $(SCHED),LOTTERY RR PRIORITY),)
++$(error SCHED must be LOTTERY, RR, or PRIORITY)
++endif
++HOSTCC ?= gcc
++
+ OBJS = \
+ 	bio.o\
+ 	console.o\
+@@ -15,6 +23,7 @@ OBJS = \
+ 	picirq.o\
+ 	pipe.o\
+ 	proc.o\
++	lottery.o\
+ 	spinlock.o\
+ 	string.o\
+ 	swtch.o\
+@@ -50,22 +59,7 @@ TOOLPREFIX := $(shell if i386-jos-elf-objdump -i 2>&1 | grep '^elf32-i386$$' >/d
+ 	echo "***" 1>&2; exit 1; fi)
+ endif
+ 
+-# If the makefile can't find QEMU, specify its path here
+-#QEMU = 
+-
+-# Try to infer the correct QEMU
+-ifndef QEMU
+-QEMU = $(shell if which qemu > /dev/null; \
+-	then echo qemu; exit; \
+-	else \
+-	qemu=/Applications/Q.app/Contents/MacOS/i386-softmmu.app/Contents/MacOS/i386-softmmu; \
+-	if test -x $$qemu; then echo $$qemu; exit; fi; fi; \
+-	echo "***" 1>&2; \
+-	echo "*** Error: Couldn't find a working QEMU executable." 1>&2; \
+-	echo "*** Is the directory containing the qemu binary in your PATH" 1>&2; \
+-	echo "*** or have you tried setting the QEMU variable in Makefile?" 1>&2; \
+-	echo "***" 1>&2; exit 1)
+-endif
++QEMU ?= qemu-system-i386
+ 
+ CC = $(TOOLPREFIX)gcc
+ AS = $(TOOLPREFIX)gas
+@@ -74,10 +68,11 @@ OBJCOPY = $(TOOLPREFIX)objcopy
+ OBJDUMP = $(TOOLPREFIX)objdump
+ #CFLAGS = -fno-pic -static -fno-builtin -fno-strict-aliasing -O2 -Wall -MD -ggdb -m32 -Werror -fno-omit-frame-pointer
+ CFLAGS = -fno-pic -static -fno-builtin -fno-strict-aliasing -Wall -MD -ggdb -m32 -Werror -fno-omit-frame-pointer
++CFLAGS += -fno-pie -DSCHED_POLICY=SCHED_$(SCHED) -DLOTTERY_SEED=$(SEED)ULL
+ CFLAGS += $(shell $(CC) -fno-stack-protector -E -x c /dev/null >/dev/null 2>&1 && echo -fno-stack-protector)
+ ASFLAGS = -m32 -gdwarf-2 -Wa,-divide
+ # FreeBSD ld wants ``elf_i386_fbsd''
+-LDFLAGS += -m $(shell $(LD) -V | grep elf_i386 2>/dev/null)
++LDFLAGS += -m elf_i386
+ 
+ xv6.img: bootblock kernel fs.img
+ 	dd if=/dev/zero of=xv6.img count=10000
+@@ -146,7 +141,7 @@ _forktest: forktest.o $(ULIB)
+ 	$(OBJDUMP) -S _forktest > forktest.asm
+ 
+ mkfs: mkfs.c fs.h
+-	gcc -m32 -Werror -Wall -o mkfs mkfs.c
++	$(HOSTCC) -Werror -Wall -o mkfs mkfs.c
+ 
+ UPROGS=\
+ 	_cat\
+@@ -164,6 +159,9 @@ UPROGS=\
+ 	_usertests\
+ 	_wc\
+ 	_zombie\
++	_ps\
++	_lotterytest\
++	_schedcheck\
+ 
+ fs.img: mkfs README $(UPROGS)
+ 	./mkfs fs.img README $(UPROGS)
+@@ -200,9 +198,9 @@ QEMUGDB = $(shell if $(QEMU) -help | grep -q '^-gdb'; \
+ 	then echo "-gdb tcp::$(GDBPORT)"; \
+ 	else echo "-s -p $(GDBPORT)"; fi)
+ ifndef CPUS
+-CPUS := 2
++CPUS := 1
+ endif
+-QEMUOPTS = -hdb fs.img xv6.img -smp $(CPUS) -m 512 $(QEMUEXTRA)
++QEMUOPTS = -drive file=xv6.img,index=0,media=disk,format=raw -drive file=fs.img,index=1,media=disk,format=raw -smp $(CPUS) -m 512 $(QEMUEXTRA)
+ 
+ qemu: fs.img xv6.img
+ 	$(QEMU) -serial mon:stdio $(QEMUOPTS)
+@@ -267,3 +265,21 @@ tar:
+ 	(cd /tmp; tar cf - xv6) | gzip >xv6-rev5.tar.gz
+ 
+ .PHONY: dist-test dist
++
++# Rebuild when changing scheduler or seed; make does not track CFLAGS itself.
++.build-config-$(SCHED)-$(SEED):
++	rm -f .build-config-*
++	touch $@
++$(OBJS): .build-config-$(SCHED)-$(SEED)
++%.o: %.c .build-config-$(SCHED)-$(SEED)
++	$(CC) $(CFLAGS) -c -o $@ $<
++
++.PHONY: check-host check-qemu docs
++check-host:
++	$(HOSTCC) -std=c99 -O2 -Wall -Wextra -Werror -I. tests/rng_test.c lottery.c -o tests/rng_test
++	./tests/rng_test
++check-qemu:
++	python3 tests/run_qemu.py --policy $(SCHED) --seed $(SEED)
++docs:
++	mkdir -p docs/doxygen
++	doxygen Doxyfile.xv6
+diff --git a/README.md b/README.md
+new file mode 100644
+index 0000000..6daa0d5
+--- /dev/null
++++ b/README.md
+@@ -0,0 +1,141 @@
++# Lottery scheduling in xv6-rev7 (x86)
++
++A complete teaching project based on MIT's exact `xv6-rev7` tag,
++commit `2ae8392a5c203a7b1bc5b8bff5eabc8b5eab8972`.
++The full operating-system source and original `LICENSE`/`README` are retained.
++This is **x86 rev7**, not xv6-riscv. New implementation prepared with AI assistance;
++review and understand it before presenting it as your project.
++
++## Features
++
++- Default one ticket; children inherit tickets; `exec()` preserves them.
++- `settickets(int)` accepts every positive signed int (1..2147483647), returns
++  0 on success and -1 on invalid arguments, leaving settings unchanged on failure.
++- A 64-bit runnable-ticket total, one accepted random winner in `[0,total)`,
++  cumulative selection, and a fresh lottery after each dispatch.
++- SplitMix64 plus rejection sampling; no modulo bias from range conversion.
++- Global `ptable.lock` protects ticket updates, selection, RNG state, and counters.
++- Exact MP2 `struct pstat` layout and `getpinfo(struct pstat *)`; NULL, kernel,
++  partial-range, and guard-page pointers rejected.
++- `pstat.ticks` counts **dispatches** (times selected), not elapsed timer ticks.
++  Counter saturates at INT_MAX. Unused snapshot slots are zero; sleeping and
++  zombie processes remain in use until their process-table slot is freed.
++- `ps`, Ctrl-P debugging, `schedcheck`, and a three-worker `lotterytest`.
++- Build-time LOTTERY, RR, and strict PRIORITY policies. Higher numeric priority
++  wins; equal priorities rotate. `setpriority(1..100)` is an optional extra API.
++- Automated QEMU checks, CSV experiment output, Doxygen configuration, and
++  implementation/requirements/GitHub guides.
++
++## Windows PowerShell -> Ubuntu -> build
++
++In Windows PowerShell:
++
++```powershell
++wsl --list --verbose
++wsl -d Ubuntu
++```
++
++Use the Ubuntu distribution name actually shown by the first command.
++In Ubuntu, keep this source directory under your Linux home, not `/mnt/c`:
++
++```bash
++sudo apt update
++sudo apt install build-essential binutils git perl qemu-system-x86 python3 unzip
++cd ~/xv6-lottery-rev7
++make SCHED=LOTTERY SEED=1
++make SCHED=LOTTERY SEED=1 CPUS=1 qemu-nox
++```
++
++The supplied archive contains this entire source folder. Unzip it into `$HOME`
++first, or apply the accompanying patch to a fresh rev7 checkout as explained in
++[the GitHub guide](docs/GITHUB.md). Your existing work need not be overwritten.
++
++Host requirements: x86-64 Linux/WSL, GCC able to emit `-m32` freestanding code,
++GNU binutils, Make, Perl, and QEMU's x86 system emulator. `mkfs` is deliberately
++built as a native host program, so 32-bit host libc is not needed for it.
++On ARM hosts use an appropriate x86 cross-toolchain; these instructions target
++Windows/WSL on x86-64. No Linux or Windows kernel is replaced.
++
++At the xv6 `$` prompt:
++
++```text
++schedcheck
++ps
++lotterytest 1000 10 20 30
++```
++
++`1000` is the measurement duration in xv6 global timer ticks, typically about
++10 seconds in QEMU (not a guarantee). Workers use 10/20/30 tickets. Expected
++worker dispatch shares in lottery mode are 16.67%, 33.33%, and 50%.
++Printed `actual_bp` / `expected_bp` are basis points: 100 bp = 1%.
++`lotterytest 10000 10 20 30` gives a longer sample.
++`Ctrl-A`, release, then `X` exits QEMU; Ctrl-P prints process information.
++Do not enter Ubuntu installation/build commands inside xv6's shell.
++
++## Compare policies
++
++Exit QEMU before rebuilding its disk images.
++
++```bash
++make SCHED=RR CPUS=1 qemu-nox
++make SCHED=PRIORITY CPUS=1 qemu-nox
++make SCHED=LOTTERY SEED=2 CPUS=1 qemu-nox
++```
++
++Run `lotterytest 1000 10 20 30` in each boot. In PRIORITY mode the worker values
++also set priorities. RR should give roughly equal shares. Strict priority should
++mostly run priority 30 while all workers are runnable; lower priorities can
++starve. LOTTERY should approach ticket proportions. Startup transitions may
++produce a few dispatches for lower-priority workers. This is intentionally a
++simple static-priority baseline, without aging.
++
++A build-configuration stamp automatically rebuilds objects after policy/seed
++changes. The image's boot banner identifies its actual compiled policy.
++
++## Automated validation
++
++Run in Ubuntu, outside xv6:
++
++```bash
++make check-host
++python3 tests/run_qemu.py --policy LOTTERY --seed 1
++python3 tests/compare.py
++```
++
++The comparison script runs RR and PRIORITY once and LOTTERY with seeds 1, 2, 3.
++Build logs, serial logs, and measurements go to `results/`. `QEMU` may be set to
++a custom emulator executable. The tests use only Python's standard library.
++A broader multicore smoke test is available:
++
++```bash
++python3 tests/run_qemu.py --policy LOTTERY --cpus 2
++```
++
++Only single-core runs assert proportional shares: multiprocessor saturation
++changes the simple one-CPU expectation. The course's `make test-mp2` suite is
++not bundled and has not been run. Our scripts are independent tests, not a claim
++of a grade or compatibility with unseen tests. See [validation](docs/VALIDATION.md).
++
++## Learn the code
++
++Read [implementation and requirements](docs/IMPLEMENTATION.md) first.
++Then inspect `proc.h`, `proc.c`, `sysproc.c`, `lottery.c`, and `lotterytest.c`.
++Open the source in VS Code from Ubuntu using `code .` with the WSL extension.
++
++```bash
++sudo apt install doxygen graphviz
++make docs
++explorer.exe "$(wslpath -w docs/doxygen/html/index.html)"
++```
++
++Doxygen provides C/header navigation and inferred call graphs; assembly and
++context-switch behavior still require reading the source and xv6 commentary.
++Generated HTML and build outputs are ignored by Git; the configuration is tracked.
++
++## Sources and scope
++
++See [source assessment and attribution](docs/SOURCES.md). This project uses the
++MP2 requirements as a reference and includes the original project's RR/priority
++comparison objective. It does not use a course invitation, impersonate a student,
++or fill in an AUTHOR pledge. If submitting to a course, use its provided base,
++tests, and instructions. This archive has not been published to your GitHub.
+diff --git a/defs.h b/defs.h
+index 23b1019..a4962e9 100644
+--- a/defs.h
++++ b/defs.h
+@@ -102,6 +102,9 @@ int             pipewrite(struct pipe*, char*, int);
+ 
+ //PAGEBREAK: 16
+ // proc.c
++int             settickets(int);
++int             setpriority(int);
++int             getpinfo(uint);
+ struct proc*    copyproc(struct proc*);
+ void            exit(void);
+ int             fork(void);
+diff --git a/docs/GITHUB.md b/docs/GITHUB.md
+new file mode 100644
+index 0000000..d6befd6
+--- /dev/null
++++ b/docs/GITHUB.md
+@@ -0,0 +1,68 @@
++# Put the complete project on your GitHub
++
++Keep the full source tree and original LICENSE. Show your contribution through
++commits, this README, test evidence, and the diff from xv6-rev7. Do not include
++compiled kernels, images, object files, or generated Doxygen HTML in ordinary
++source commits. Generated HTML can be published separately with GitHub Pages.
++
++## Recommended workflow: preserve upstream history
++
++1. On GitHub, fork https://github.com/mit-pdos/xv6-public into your own account.
++2. In Ubuntu, create a fresh working folder (preserve your existing xv6-public):
++
++```bash
++cd ~
++git clone --branch xv6-rev7 https://github.com/mit-pdos/xv6-public.git xv6-lottery-work
++cd xv6-lottery-work
++git switch -c lottery-scheduler
++```
++
++3. Apply the accompanying `lottery-rev7.patch`, using its actual extracted path:
++
++```bash
++git apply --check /path/to/lottery-rev7.patch
++git apply /path/to/lottery-rev7.patch
++make check-host
++python3 tests/run_qemu.py --policy LOTTERY
++```
++
++The patch targets the exact unmodified rev7 tag. If applying to a modified
++checkout fails, use the fresh checkout above; do not reset away your own work.
++The full-source folder in the archive can also be built directly without Git.
++
++4. Inspect the changes, then connect your fork (replace YOUR-USERNAME):
++
++```bash
++git diff --stat
++git remote rename origin upstream
++git remote add origin https://github.com/YOUR-USERNAME/xv6-public.git
++git add .
++git commit -m "Implement lottery scheduling and comparison experiments on rev7"
++git push -u origin lottery-scheduler
++```
++
++Configure Git with your own name/email if needed. Authenticate using GitHub's
++supported credentials; do not put tokens into source files. Set your fork's
++default branch to lottery-scheduler if you want visitors to see this project
++first. Rename the fork on GitHub if desired and update origin accordingly.
++
++## Explain your contribution
++
++Describe the kernel changes you understand, experimental observations, and
++limitations. Credit MIT and the references in SOURCES.md, and retain the AI
++assistance statement or adapt it accurately to your own contribution. Never
++claim that private course tests passed when only our independent tests ran.
++If this is an actual course submission, follow its repository/submission rules;
++the public portfolio workflow above is for your own project.
++
++## Files to highlight
++
++- README.md: overview and reproducible commands
++- docs/IMPLEMENTATION.md: requirements, architecture, and measurement method
++- docs/VALIDATION.md: actual validation and limitations
++- proc.c, lottery.c, sysproc.c: kernel implementation
++- lotterytest.c, schedcheck.c, tests/: experiments and checks
++- Doxyfile.xv6: regenerate code-reference HTML
++
++No GitHub repository has been created or pushed by the assistant. You control
++the destination account and publish after reviewing the delivered source.
+diff --git a/docs/IMPLEMENTATION.md b/docs/IMPLEMENTATION.md
+new file mode 100644
+index 0000000..712e204
+--- /dev/null
++++ b/docs/IMPLEMENTATION.md
+@@ -0,0 +1,179 @@
++# Requirements and implementation guide
++
++## Accepted design
++
++The baseline is MIT xv6-public rev7, commit
++`2ae8392a5c203a7b1bc5b8bff5eabc8b5eab8972`. All implementation operates in this
++teaching kernel inside QEMU. WSL builds it and runs the emulator.
++
++| Requirement | Implementation | Verification |
++|---|---|---|
++| Default one ticket | allocproc initializes tickets=1 | schedcheck |
++| Inherit on fork | Copy before publishing RUNNABLE | parent/child pipe test |
++| Positive ticket setter | settickets, syscall 22 | valid, zero, negative, INT_MAX |
++| Exactly one accepted winner | lottery_below and cumulative subtraction | kernel experiments |
++| Runnable-only lottery | First and second pass under ptable.lock | code review + CPU-bound run |
++| Overflow-safe totals | unsigned long long | three INT_MAX workers |
++| Unbiased range conversion | bitmask and rejection | host range/distribution tests |
++| Exact pstat layout | pstat.h, four int arrays in required order | compiled clients |
++| Process snapshot syscall | getpinfo, syscall 23 | populated + zero unused slots |
++| Invalid pointer rejection | extent and every-page validation | NULL, wrap, kernel, guard, partial |
++| Per-process selection count | increment immediately before swtch | statistics output |
++| RR comparison | original traversal with same instrumentation | equal/unequal workers |
++| Priority comparison | highest priority; rotate ties | equal/unequal workers |
++| Reproducible configuration | build-time seed + config stamp | mode/seed boots |
++| Share behavior | simultaneous CPU-bound measurement window | CSV results |
++
++## Modified and new files
++
++| File | Responsibility |
++|---|---|
++| proc.h | tickets, sched_count, priority fields |
++| proc.c | lifecycle initialization/inheritance, three scheduler policies, locking, statistics, setters |
++| lottery.c / lottery.h | 64-bit PRNG and bounded random selection |
++| schedpolicy.h | policy constants, seed, defaults, priority bounds |
++| pstat.h | exact MP2 snapshot ABI; ticks is dispatch count |
++| sysproc.c | validate syscall arguments and destination pages |
++| syscall.h / syscall.c | numbers 22/23/24 and dispatch table |
++| defs.h | kernel prototypes |
++| user.h / usys.S | user API declarations and assembly syscall stubs |
++| ps.c | show snapshot from user space |
++| lotterytest.c | barrier-synchronized workers, fixed measurement window, shares |
++| schedcheck.c | API, inheritance, memory-validation, slot cleanup, large-total checks |
++| Makefile | select modes/seeds, modern x86 QEMU, native mkfs, new programs, test/docs targets |
++| sh.c | accurate noreturn annotation for modern GCC |
++| kernel.ld | explicit physical load addresses for modern GNU ld |
++| tests/ | host RNG checks, QEMU runner, comparison batch |
++| Doxyfile.xv6 | browsable HTML documentation configuration |
++
++## Process lifecycle
++
++1. `allocproc()` reserves an UNUSED slot while holding ptable.lock and initializes
++   ticket count 1, dispatch count 0, priority 1.
++2. `fork()` copies the parent's ticket and priority values before publishing the
++   child as RUNNABLE. It does not copy dispatch history.
++3. `settickets(n)` changes only the caller, under the same lock. A failed call
++   leaves the old allocation unchanged. A child can change its own allocation.
++4. `exec()` replaces the program image without creating a new process, so it
++   preserves scheduling settings and accumulated dispatches.
++5. Exited processes are ZOMBIE until wait() frees their slot. They appear in
++   snapshots but cannot win a lottery. Reuse reinitializes the new process.
++
++Tickets are copied on fork, not split. They are experimental weights, not secure
++per-user resource budgets: a program can increase its own tickets and fork more
++processes. Privilege checks, per-user budgets, ticket transfer, and currencies
++are outside this teaching implementation.
++
++## One scheduling decision
++
++With ptable.lock held:
++
++1. Add tickets of RUNNABLE processes to a 64-bit total T.
++2. If T=0, release the lock and retry with interrupts enabled. Preserve rev7's
++   idle polling rather than introduce a new wakeup protocol.
++3. Obtain one accepted random integer r in [0,T).
++4. Scan RUNNABLE processes in table order. If r < p->tickets, choose p;
++   otherwise subtract p->tickets and continue.
++5. Set current process, switch user address space, set RUNNING, increment its
++   dispatch counter, then swtch into it.
++6. The process follows xv6's existing lock handoff: it releases ptable.lock
++   after the switch and reacquires it before switching back. The scheduler
++   restores the kernel address space, releases the lock, and starts a new draw.
++
++Example: weights 10/20/30 correspond to ranges 0..9, 10..29, 30..59. Winner 37
++selects the third process. A range is recomputed each decision; individual
++physical ticket objects are never allocated. Blocked and already-running
++processes have no range in that draw. Complexity is O(NPROC) per lottery and
++constant extra scheduler storage.
++
++## Randomness and bounds
++
++A SplitMix64 state is initialized once with SEED (default 1), then advanced only
++under ptable.lock. Given limit T, form a mask for the next power-of-two range,
++mask a random 64-bit result, and reject values >=T. No 64-bit division library
++helper is required by the 32-bit freestanding kernel. No ticket endpoint is
++counted twice. Internal rejection retries yield one accepted winning ticket.
++
++All positive int ticket counts are accepted. With NPROC=64, the largest total
++is 64 * 2147483647 = 137438953408, which fits comfortably in 64 bits.
++This PRNG is for simulation/scheduling experiments, not cryptographic security.
++A fixed seed reproduces the RNG stream, but exact end-to-end schedules can still
++vary with emulated interrupts, timing, and runnable-set changes.
++
++## getpinfo and safety
++
++The supplied pstat ABI is unchanged. Kernel getpinfo makes a zero-initialized
++1024-byte snapshot (with NPROC=64) under ptable.lock, then copyout copies it into
++the caller's memory after unlocking. inuse is derived from state != UNUSED;
++it is not a sticky flag set once on a win. Every slot has corresponding array
++indices for inuse, tickets, pid, ticks.
++
++sys_getpinfo validates an extracted address: nonzero, wholly inside proc->sz,
++and user-accessible on every covered page (including rejection of the protected
++stack guard). Subtraction is used for extent checks to avoid wrapping addition.
++The kernel returns -1 on failure. Plain integer argument setters also check
++argument extraction, not just the final value.
++
++## What is measured
++
++pstat.ticks is the number of dispatches, matching MP2's wording 'chosen to run'.
++It is not global uptime, actual elapsed CPU nanoseconds, or a count only of
++calls to yield(). We increment it at selection, including runs that block or
++exit before a timer tick. It saturates at INT_MAX; very long saturated runs
++must be restarted to measure deltas. Some course tests may define ticks as
++charged timer ticks instead; inspect your actual supplied tests before adapting.
++
++lotterytest creates three workers and waits for readiness. Workers receive
++settings and block on a pipe start gate. The parent snapshots counters, releases
++the gate, sleeps for the requested measurement window, and snapshots again.
++Workers do volatile arithmetic without printing or syscalls in their hot loop.
++The parent then kills and reaps all workers. Statistics are differences for
++those PIDs only, not since-boot counts of all processes. Gate-release transitions
++and final timer boundaries can contribute a few extra dispatches.
++
++Expected lottery share = worker tickets / sum(worker tickets), while all workers
++are continuously runnable. Observed share = worker dispatch delta / sum(worker
++dispatch deltas). For these CPU-bound workers on one CPU with comparable quanta,
++this is a proxy for CPU-time share. It is not an exact CPU-time measurement.
++
++Short-run variance is normal. Under an ideal independent lottery with stable
++probability p and n decisions, the count standard deviation is sqrt(n*p*(1-p)).
++No deterministic maximum waiting time is guaranteed. Repeat multiple seeds and
++longer windows instead of expecting exact ratios or claiming starvation is
++impossible.
++
++## Comparisons
++
++- RR: original rev7 scan of all runnable slots. Equal CPU-bound workers should
++  obtain roughly equal shares, regardless of ticket allocation.
++- LOTTERY: relative allocation is probabilistic; low-ticket processes retain a
++  nonzero chance. No hard real-time deadline guarantees.
++- PRIORITY: largest priority wins, rotating among ties. Lower priorities can
++  starve while a higher-priority task remains runnable. No aging is included.
++
++setpriority accepts 1..100, returns 0/-1, affects only the caller, and is inherited
++by children. It is independent of tickets. Only the comparison test maps its
++worker arguments to both fields in PRIORITY mode. The controller has priority
++100 so it can stop the experiment even when workers would starve normal tasks.
++
++Default CPUS=1 is intentional. Global locking makes selection and updates safe
++across CPUs, but simple single-CPU expected shares do not transfer directly to
++multicore saturation (a single process cannot run on two CPUs simultaneously).
++The automated multicore run checks liveness/APIs without asserting those shares.
++
++## Build notes
++
++The host mkfs utility is compiled natively; the kernel and xv6 user programs
++remain freestanding 32-bit x86. The shell's recursive dispatcher is correctly
++annotated noreturn rather than disabling all compiler warnings. Raw disk formats
++are explicitly specified to QEMU. A configuration stamp invalidates objects when
++policy or seed changes. Existing xv6 linker warnings about RWX segments and old
++assembly stack annotations can remain; they are not test failures.
++
++Modern GNU ld can assign incorrect physical load addresses to rev7's later
++sections. kernel.ld explicitly maps every allocated section to its virtual
++address minus KERNBASE (0x80000000). This preserves the x86 memory layout.
++QEMU uses 512 MiB: rev7 initializes physical memory up to PHYSTOP (224 MiB),
++so a smaller 128 MiB virtual machine is insufficient without changing PHYSTOP.
++Priority tie rotation maintains a separate cursor for each priority so a
++high-priority controller waking up does not repeatedly favor the first worker.
+diff --git a/docs/SOURCES.md b/docs/SOURCES.md
+new file mode 100644
+index 0000000..08d67d1
+--- /dev/null
++++ b/docs/SOURCES.md
+@@ -0,0 +1,42 @@
++# Sources, selected ideas, and attribution
++
++## Base source
++
++- MIT xv6-public, tag xv6-rev7:
++  https://github.com/mit-pdos/xv6-public/tree/xv6-rev7
++- Exact base commit: 2ae8392a5c203a7b1bc5b8bff5eabc8b5eab8972.
++- Preserve the supplied MIT LICENSE and upstream README. The new project README
++  explains the additions rather than claiming authorship of xv6 itself.
++
++## User-provided references
++
++1. MP2 specification: https://moss.cs.iit.edu/cs450/mp2-xv6.html
++   Adopted: one default ticket, inherited tickets, settickets, exact pstat ABI,
++   getpinfo, argument validation. This project does not include its private tests.
++2. https://github.com/justine-george/Lottery-Scheduling-XV6
++   Studied: separation of kernel selection, ticket API, and user-level statistics.
++   Avoided: inclusive random upper bound paired with an extra first-process
++   outcome; counting only yield calls; stale inuse tracking.
++3. https://github.com/human37/xv6-lottery-scheduler
++   Adopted concept: selectable scheduler policies for comparison.
++   Avoided: a new eligibility draw for each candidate, null process lock access,
++   and unprotected multicore ticket/RNG state. Its code is RISC-V, not this base.
++4. https://github.com/avaiyang/xv6-lottery-scheduling
++   Studied: simple two-pass runnable-ticket accounting and restarting after a
++   successful dispatch. Avoided: inclusive-bound error, missing inheritance,
++   invalid ticket acceptance, missing source files/statistics.
++5. OSTEP proportional-share scheduling chapter:
++   https://pages.cs.wisc.edu/~remzi/OSTEP/cpu-sched-lottery.pdf
++   Conceptual background: ticket weights and long-run probabilistic shares.
++
++The scheduler, API wrappers, user programs, and test harness here were written
++for this rev7 project; they are not a copied repository submission. Reviewed
++third-party projects were references, not certifications of correctness.
++
++## PRNG
++
++The SplitMix64 state transition in lottery.c is adapted from Sebastiano Vigna's
++public-domain source: https://prng.di.unimi.it/splitmix64.c . Its original notice
++is preserved in docs/SPLITMIX64-LICENSE.txt. The bounded-range rejection code is
++part of this implementation. No LGPL MT19937 source from the example repos was
++incorporated.
+diff --git a/docs/SPLITMIX64-LICENSE.txt b/docs/SPLITMIX64-LICENSE.txt
+new file mode 100644
+index 0000000..0f88539
+--- /dev/null
++++ b/docs/SPLITMIX64-LICENSE.txt
+@@ -0,0 +1,16 @@
++/*  Written in 2015 by Sebastiano Vigna (vigna@acm.org)
++
++To the extent possible under law, the author has dedicated all copyright
++and related and neighboring rights to this software to the public domain
++worldwide.
++
++Permission to use, copy, modify, and/or distribute this software for any
++purpose with or without fee is hereby granted.
++
++THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
++WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
++MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
++ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
++WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
++ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF OR
++IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE. */
+diff --git a/docs/VALIDATION.md b/docs/VALIDATION.md
+new file mode 100644
+index 0000000..21a2d28
+--- /dev/null
++++ b/docs/VALIDATION.md
+@@ -0,0 +1,64 @@
++# Validation performed — 25 October 2026
++
++## Environment
++
++- Exact MIT xv6-rev7 base, x86 target.
++- Linux x86-64 container, GCC 13.3, GNU binutils 2.42, QEMU 8.2.2.
++- 512 MiB virtual RAM; primary comparisons use one virtual CPU.
++- This is an actual emulator run, not a simulated scheduling spreadsheet.
++- Windows/WSL installation was not executed here; provided commands target Ubuntu
++  on an x86-64 Windows machine. Doxygen configuration is supplied but HTML
++  generation was not tested in this environment.
++
++## Completed checks
++
++- All LOTTERY/RR/PRIORITY kernel and user builds succeeded with -Werror.
++- Host range checks passed for six limits including 64 * INT_MAX.
++- 600,000 three-way draws produced 200036 / 200060 / 199904 samples.
++- Seed reproducibility check passed.
++- QEMU API checks passed in each configuration: default/inherited tickets,
++  setter validation, invalid pointers including guard page, unchanged parent,
++  process cleanup, zeroed unused slots, dispatch counting, INT_MAX acceptance,
++  and a workload with more than 2^32 total runnable tickets.
++- Equal-worker and weighted-worker experiments passed in RR and PRIORITY and
++  LOTTERY with seeds 1, 2, and 3. Each single-CPU window lasted 1000 timer ticks.
++- A two-CPU LOTTERY smoke run used two 200-tick windows; it checks liveness and
++  APIs without asserting the single-CPU proportional-share formula.
++- Python harness syntax and git whitespace checks passed.
++- The delivery patch was checked against the exact pristine upstream tag.
++
++## Measured weighted-worker dispatch shares (10 / 20 / 30)
++
++| Policy | Seed | Worker A | Worker B | Worker C |
++|---|---:|---:|---:|---:|
++| RR | 1 | 33.33% | 33.33% | 33.33% |
++| PRIORITY | 1 | 0.00% | 0.00% | 100.00% |
++| LOTTERY | 1 | 16.40% | 34.00% | 49.60% |
++| LOTTERY | 2 | 16.10% | 34.80% | 49.10% |
++| LOTTERY | 3 | 14.12% | 37.07% | 48.79% |
++
++Expected lottery shares: 16.67%, 33.33%, 50%. Expected RR: equal thirds.
++Expected strict priority: 0%, 0%, 100% while all three workers remain runnable.
++The three lottery seeds demonstrate finite-sample variation; they do not prove
++fairness for all seeds or eliminate starvation risk. The statistical check uses
++an intentionally broad 7-percentage-point tolerance over 1000 ticks.
++
++`pstat.ticks` counts dispatches, not elapsed CPU time. Values are normalized over
++only these three workers, excluding the controller, shell, and other processes.
++CPU-bound workers normally consume similar timer-delimited slices, making this
++a useful CPU-share proxy. I/O-bound tasks need actual CPU-time accounting for
++that interpretation. The controller can wake on each timer tick to recheck its
++sleep interval; its short kernel executions are excluded from worker shares.
++
++See `validation/*.log` for serial transcripts (line endings and trailing
++spaces normalized) and `validation/*.csv` for data.
++Repeated boots with the same seed can still differ because device/host timing
++changes when processes are runnable and how many random numbers are consumed.
++
++## Limits
++
++The private MP2 suite was not available and was not run. These results do not
++claim a course score. The original full xv6 usertests suite was not run. The
++project retains a teaching kernel's limitations and is not production software.
++No hard deadline or bounded wait guarantee is provided. No adaptive ticket
++allocation, ticket transfer, or priority aging is implemented.
+diff --git a/docs/validation/all-results.csv b/docs/validation/all-results.csv
+new file mode 100644
+index 0000000..347d79a
+--- /dev/null
++++ b/docs/validation/all-results.csv
+@@ -0,0 +1,37 @@
++scenario,policy,seed,cpus,pid,tickets,dispatches,actual_bp,expected_bp
++equal,LOTTERY,1,1,10,1,337,3370,3333
++equal,LOTTERY,1,1,11,1,321,3210,3333
++equal,LOTTERY,1,1,12,1,342,3420,3333
++weighted,LOTTERY,1,1,14,10,164,1640,1666
++weighted,LOTTERY,1,1,15,20,340,3400,3333
++weighted,LOTTERY,1,1,16,30,496,4960,5000
++equal,LOTTERY,1,2,10,1,55,2750,3333
++equal,LOTTERY,1,2,11,1,74,3700,3333
++equal,LOTTERY,1,2,12,1,71,3550,3333
++weighted,LOTTERY,1,2,14,10,33,1650,1666
++weighted,LOTTERY,1,2,15,20,69,3450,3333
++weighted,LOTTERY,1,2,16,30,98,4900,5000
++equal,LOTTERY,2,1,10,1,320,3203,3333
++equal,LOTTERY,2,1,11,1,336,3363,3333
++equal,LOTTERY,2,1,12,1,343,3433,3333
++weighted,LOTTERY,2,1,14,10,161,1610,1666
++weighted,LOTTERY,2,1,15,20,348,3480,3333
++weighted,LOTTERY,2,1,16,30,491,4910,5000
++equal,LOTTERY,3,1,10,1,328,3280,3333
++equal,LOTTERY,3,1,11,1,330,3300,3333
++equal,LOTTERY,3,1,12,1,342,3420,3333
++weighted,LOTTERY,3,1,14,10,141,1412,1666
++weighted,LOTTERY,3,1,15,20,370,3707,3333
++weighted,LOTTERY,3,1,16,30,487,4879,5000
++equal,PRIORITY,1,1,10,1,334,3340,3333
++equal,PRIORITY,1,1,11,1,333,3330,3333
++equal,PRIORITY,1,1,12,1,333,3330,3333
++weighted,PRIORITY,1,1,14,10,0,0,0
++weighted,PRIORITY,1,1,15,20,0,0,0
++weighted,PRIORITY,1,1,16,30,1000,10000,10000
++equal,RR,1,1,10,1,334,3333,3333
++equal,RR,1,1,11,1,334,3333,3333
++equal,RR,1,1,12,1,334,3333,3333
++weighted,RR,1,1,14,10,334,3333,3333
++weighted,RR,1,1,15,20,334,3333,3333
++weighted,RR,1,1,16,30,334,3333,3333
+diff --git a/docs/validation/lottery-seed1-cpu1.csv b/docs/validation/lottery-seed1-cpu1.csv
+new file mode 100644
+index 0000000..c050b8a
+--- /dev/null
++++ b/docs/validation/lottery-seed1-cpu1.csv
+@@ -0,0 +1,7 @@
++scenario,policy,seed,cpus,pid,tickets,dispatches,actual_bp,expected_bp
++equal,LOTTERY,1,1,10,1,337,3370,3333
++equal,LOTTERY,1,1,11,1,321,3210,3333
++equal,LOTTERY,1,1,12,1,342,3420,3333
++weighted,LOTTERY,1,1,14,10,164,1640,1666
++weighted,LOTTERY,1,1,15,20,340,3400,3333
++weighted,LOTTERY,1,1,16,30,496,4960,5000
+diff --git a/docs/validation/lottery-seed1-cpu1.log b/docs/validation/lottery-seed1-cpu1.log
+new file mode 100644
+index 0000000..8259c53
+--- /dev/null
++++ b/docs/validation/lottery-seed1-cpu1.log
+@@ -0,0 +1,44 @@
++xv6...
++scheduler: LOTTERY
++cpu0: starting
++init: starting sh
++$ schedcheck
++PASS valid stats pointer
++PASS default one ticket (fresh shell)
++PASS set positive tickets
++PASS reject zero tickets
++PASS reject negative tickets
++PASS invalid call preserves tickets
++PASS reject NULL
++PASS reject wrapping pointer
++PASS reject kernel pointer
++PASS reject partial buffer
++PASS reject stack guard page
++PASS priority validation
++PASS child inherits tickets
++PASS child changes do not alter parent
++PASS reaped child absent
++PASS dispatch count recorded
++PASS unused stats slots zeroed
++PASS accept INT_MAX tickets
++PASS 64-bit ticket-total workload completed
++SCHEDCHECK PASS failures=0
++$ ps
++policy=LOTTERY (ticks means dispatches)
++PID TICKETS DISPATCHES
++1 1 25
++2 1 21
++8 1 9
++$ lotterytest 1000 1 1 1
++policy=LOTTERY duration_ticks=1000 worker_dispatches=1000
++RESULT policy=LOTTERY pid=10 tickets=1 dispatches=337 actual_bp=3370 expected_bp=3333
++RESULT policy=LOTTERY pid=11 tickets=1 dispatches=321 actual_bp=3210 expected_bp=3333
++RESULT policy=LOTTERY pid=12 tickets=1 dispatches=342 actual_bp=3420 expected_bp=3333
++100 basis points = 1 percent; shares exclude controller/shell.
++$ lotterytest 1000 10 20 30
++policy=LOTTERY duration_ticks=1000 worker_dispatches=1000
++RESULT policy=LOTTERY pid=14 tickets=10 dispatches=164 actual_bp=1640 expected_bp=1666
++RESULT policy=LOTTERY pid=15 tickets=20 dispatches=340 actual_bp=3400 expected_bp=3333
++RESULT policy=LOTTERY pid=16 tickets=30 dispatches=496 actual_bp=4960 expected_bp=5000
++100 basis points = 1 percent; shares exclude controller/shell.
++$
+diff --git a/docs/validation/lottery-seed1-cpu2.csv b/docs/validation/lottery-seed1-cpu2.csv
+new file mode 100644
+index 0000000..319edca
+--- /dev/null
++++ b/docs/validation/lottery-seed1-cpu2.csv
+@@ -0,0 +1,7 @@
++scenario,policy,seed,cpus,pid,tickets,dispatches,actual_bp,expected_bp
++equal,LOTTERY,1,2,10,1,55,2750,3333
++equal,LOTTERY,1,2,11,1,74,3700,3333
++equal,LOTTERY,1,2,12,1,71,3550,3333
++weighted,LOTTERY,1,2,14,10,33,1650,1666
++weighted,LOTTERY,1,2,15,20,69,3450,3333
++weighted,LOTTERY,1,2,16,30,98,4900,5000
+diff --git a/docs/validation/lottery-seed1-cpu2.log b/docs/validation/lottery-seed1-cpu2.log
+new file mode 100644
+index 0000000..8ed9518
+--- /dev/null
++++ b/docs/validation/lottery-seed1-cpu2.log
+@@ -0,0 +1,44 @@
++xv6...
++scheduler: LOTTERY
++cpu0: starting
++init: starting sh
++$ schedcheck
++PASS valid stats pointer
++PASS default one ticket (fresh shell)
++PASS set positive tickets
++PASS reject zero tickets
++PASS reject negative tickets
++PASS invalid call preserves tickets
++PASS reject NULL
++PASS reject wrapping pointer
++PASS reject kernel pointer
++PASS reject partial buffer
++PASS reject stack guard page
++PASS priority validation
++PASS child inherits tickets
++PASS child changes do not alter parent
++PASS reaped child absent
++PASS dispatch count recorded
++PASS unused stats slots zeroed
++PASS accept INT_MAX tickets
++PASS 64-bit ticket-total workload completed
++SCHEDCHECK PASS failures=0
++$ ps
++policy=LOTTERY (ticks means dispatches)
++PID TICKETS DISPATCHES
++1 1 25
++2 1 22
++8 1 10
++$ lotterytest 200 1 1 1
++policy=LOTTERY duration_ticks=200 worker_dispatches=200
++RESULT policy=LOTTERY pid=10 tickets=1 dispatches=55 actual_bp=2750 expected_bp=3333
++RESULT policy=LOTTERY pid=11 tickets=1 dispatches=74 actual_bp=3700 expected_bp=3333
++RESULT policy=LOTTERY pid=12 tickets=1 dispatches=71 actual_bp=3550 expected_bp=3333
++100 basis points = 1 percent; shares exclude controller/shell.
++$ lotterytest 200 10 20 30
++policy=LOTTERY duration_ticks=200 worker_dispatches=200
++RESULT policy=LOTTERY pid=14 tickets=10 dispatches=33 actual_bp=1650 expected_bp=1666
++RESULT policy=LOTTERY pid=15 tickets=20 dispatches=69 actual_bp=3450 expected_bp=3333
++RESULT policy=LOTTERY pid=16 tickets=30 dispatches=98 actual_bp=4900 expected_bp=5000
++100 basis points = 1 percent; shares exclude controller/shell.
++$
+diff --git a/docs/validation/lottery-seed2-cpu1.csv b/docs/validation/lottery-seed2-cpu1.csv
+new file mode 100644
+index 0000000..d02cf17
+--- /dev/null
++++ b/docs/validation/lottery-seed2-cpu1.csv
+@@ -0,0 +1,7 @@
++scenario,policy,seed,cpus,pid,tickets,dispatches,actual_bp,expected_bp
++equal,LOTTERY,2,1,10,1,320,3203,3333
++equal,LOTTERY,2,1,11,1,336,3363,3333
++equal,LOTTERY,2,1,12,1,343,3433,3333
++weighted,LOTTERY,2,1,14,10,161,1610,1666
++weighted,LOTTERY,2,1,15,20,348,3480,3333
++weighted,LOTTERY,2,1,16,30,491,4910,5000
+diff --git a/docs/validation/lottery-seed2-cpu1.log b/docs/validation/lottery-seed2-cpu1.log
+new file mode 100644
+index 0000000..5705eb4
+--- /dev/null
++++ b/docs/validation/lottery-seed2-cpu1.log
+@@ -0,0 +1,44 @@
++xv6...
++scheduler: LOTTERY
++cpu0: starting
++init: starting sh
++$ schedcheck
++PASS valid stats pointer
++PASS default one ticket (fresh shell)
++PASS set positive tickets
++PASS reject zero tickets
++PASS reject negative tickets
++PASS invalid call preserves tickets
++PASS reject NULL
++PASS reject wrapping pointer
++PASS reject kernel pointer
++PASS reject partial buffer
++PASS reject stack guard page
++PASS priority validation
++PASS child inherits tickets
++PASS child changes do not alter parent
++PASS reaped child absent
++PASS dispatch count recorded
++PASS unused stats slots zeroed
++PASS accept INT_MAX tickets
++PASS 64-bit ticket-total workload completed
++SCHEDCHECK PASS failures=0
++$ ps
++policy=LOTTERY (ticks means dispatches)
++PID TICKETS DISPATCHES
++1 1 25
++2 1 23
++8 1 9
++$ lotterytest 1000 1 1 1
++policy=LOTTERY duration_ticks=1000 worker_dispatches=999
++RESULT policy=LOTTERY pid=10 tickets=1 dispatches=320 actual_bp=3203 expected_bp=3333
++RESULT policy=LOTTERY pid=11 tickets=1 dispatches=336 actual_bp=3363 expected_bp=3333
++RESULT policy=LOTTERY pid=12 tickets=1 dispatches=343 actual_bp=3433 expected_bp=3333
++100 basis points = 1 percent; shares exclude controller/shell.
++$ lotterytest 1000 10 20 30
++policy=LOTTERY duration_ticks=1000 worker_dispatches=1000
++RESULT policy=LOTTERY pid=14 tickets=10 dispatches=161 actual_bp=1610 expected_bp=1666
++RESULT policy=LOTTERY pid=15 tickets=20 dispatches=348 actual_bp=3480 expected_bp=3333
++RESULT policy=LOTTERY pid=16 tickets=30 dispatches=491 actual_bp=4910 expected_bp=5000
++100 basis points = 1 percent; shares exclude controller/shell.
++$
+diff --git a/docs/validation/lottery-seed3-cpu1.csv b/docs/validation/lottery-seed3-cpu1.csv
+new file mode 100644
+index 0000000..87eb385
+--- /dev/null
++++ b/docs/validation/lottery-seed3-cpu1.csv
+@@ -0,0 +1,7 @@
++scenario,policy,seed,cpus,pid,tickets,dispatches,actual_bp,expected_bp
++equal,LOTTERY,3,1,10,1,328,3280,3333
++equal,LOTTERY,3,1,11,1,330,3300,3333
++equal,LOTTERY,3,1,12,1,342,3420,3333
++weighted,LOTTERY,3,1,14,10,141,1412,1666
++weighted,LOTTERY,3,1,15,20,370,3707,3333
++weighted,LOTTERY,3,1,16,30,487,4879,5000
+diff --git a/docs/validation/lottery-seed3-cpu1.log b/docs/validation/lottery-seed3-cpu1.log
+new file mode 100644
+index 0000000..b8346bd
+--- /dev/null
++++ b/docs/validation/lottery-seed3-cpu1.log
+@@ -0,0 +1,44 @@
++xv6...
++scheduler: LOTTERY
++cpu0: starting
++init: starting sh
++$ schedcheck
++PASS valid stats pointer
++PASS default one ticket (fresh shell)
++PASS set positive tickets
++PASS reject zero tickets
++PASS reject negative tickets
++PASS invalid call preserves tickets
++PASS reject NULL
++PASS reject wrapping pointer
++PASS reject kernel pointer
++PASS reject partial buffer
++PASS reject stack guard page
++PASS priority validation
++PASS child inherits tickets
++PASS child changes do not alter parent
++PASS reaped child absent
++PASS dispatch count recorded
++PASS unused stats slots zeroed
++PASS accept INT_MAX tickets
++PASS 64-bit ticket-total workload completed
++SCHEDCHECK PASS failures=0
++$ ps
++policy=LOTTERY (ticks means dispatches)
++PID TICKETS DISPATCHES
++1 1 26
++2 1 21
++8 1 10
++$ lotterytest 1000 1 1 1
++policy=LOTTERY duration_ticks=1000 worker_dispatches=1000
++RESULT policy=LOTTERY pid=10 tickets=1 dispatches=328 actual_bp=3280 expected_bp=3333
++RESULT policy=LOTTERY pid=11 tickets=1 dispatches=330 actual_bp=3300 expected_bp=3333
++RESULT policy=LOTTERY pid=12 tickets=1 dispatches=342 actual_bp=3420 expected_bp=3333
++100 basis points = 1 percent; shares exclude controller/shell.
++$ lotterytest 1000 10 20 30
++policy=LOTTERY duration_ticks=1000 worker_dispatches=998
++RESULT policy=LOTTERY pid=14 tickets=10 dispatches=141 actual_bp=1412 expected_bp=1666
++RESULT policy=LOTTERY pid=15 tickets=20 dispatches=370 actual_bp=3707 expected_bp=3333
++RESULT policy=LOTTERY pid=16 tickets=30 dispatches=487 actual_bp=4879 expected_bp=5000
++100 basis points = 1 percent; shares exclude controller/shell.
++$
+diff --git a/docs/validation/priority-seed1-cpu1.csv b/docs/validation/priority-seed1-cpu1.csv
+new file mode 100644
+index 0000000..f08172a
+--- /dev/null
++++ b/docs/validation/priority-seed1-cpu1.csv
+@@ -0,0 +1,7 @@
++scenario,policy,seed,cpus,pid,tickets,dispatches,actual_bp,expected_bp
++equal,PRIORITY,1,1,10,1,334,3340,3333
++equal,PRIORITY,1,1,11,1,333,3330,3333
++equal,PRIORITY,1,1,12,1,333,3330,3333
++weighted,PRIORITY,1,1,14,10,0,0,0
++weighted,PRIORITY,1,1,15,20,0,0,0
++weighted,PRIORITY,1,1,16,30,1000,10000,10000
+diff --git a/docs/validation/priority-seed1-cpu1.log b/docs/validation/priority-seed1-cpu1.log
+new file mode 100644
+index 0000000..9907153
+--- /dev/null
++++ b/docs/validation/priority-seed1-cpu1.log
+@@ -0,0 +1,44 @@
++xv6...
++scheduler: PRIORITY
++cpu0: starting
++init: starting sh
++$ schedcheck
++PASS valid stats pointer
++PASS default one ticket (fresh shell)
++PASS set positive tickets
++PASS reject zero tickets
++PASS reject negative tickets
++PASS invalid call preserves tickets
++PASS reject NULL
++PASS reject wrapping pointer
++PASS reject kernel pointer
++PASS reject partial buffer
++PASS reject stack guard page
++PASS priority validation
++PASS child inherits tickets
++PASS child changes do not alter parent
++PASS reaped child absent
++PASS dispatch count recorded
++PASS unused stats slots zeroed
++PASS accept INT_MAX tickets
++PASS 64-bit ticket-total workload completed
++SCHEDCHECK PASS failures=0
++$ ps
++policy=PRIORITY (ticks means dispatches)
++PID TICKETS DISPATCHES
++1 1 26
++2 1 20
++8 1 9
++$ lotterytest 1000 1 1 1
++policy=PRIORITY duration_ticks=1000 worker_dispatches=1000
++RESULT policy=PRIORITY pid=10 tickets=1 dispatches=334 actual_bp=3340 expected_bp=3333
++RESULT policy=PRIORITY pid=11 tickets=1 dispatches=333 actual_bp=3330 expected_bp=3333
++RESULT policy=PRIORITY pid=12 tickets=1 dispatches=333 actual_bp=3330 expected_bp=3333
++100 basis points = 1 percent; shares exclude controller/shell.
++$ lotterytest 1000 10 20 30
++policy=PRIORITY duration_ticks=1000 worker_dispatches=1000
++RESULT policy=PRIORITY pid=14 tickets=10 dispatches=0 actual_bp=0 expected_bp=0
++RESULT policy=PRIORITY pid=15 tickets=20 dispatches=0 actual_bp=0 expected_bp=0
++RESULT policy=PRIORITY pid=16 tickets=30 dispatches=1000 actual_bp=10000 expected_bp=10000
++100 basis points = 1 percent; shares exclude controller/shell.
++$
+diff --git a/docs/validation/rr-seed1-cpu1.csv b/docs/validation/rr-seed1-cpu1.csv
+new file mode 100644
+index 0000000..e2ccbc4
+--- /dev/null
++++ b/docs/validation/rr-seed1-cpu1.csv
+@@ -0,0 +1,7 @@
++scenario,policy,seed,cpus,pid,tickets,dispatches,actual_bp,expected_bp
++equal,RR,1,1,10,1,334,3333,3333
++equal,RR,1,1,11,1,334,3333,3333
++equal,RR,1,1,12,1,334,3333,3333
++weighted,RR,1,1,14,10,334,3333,3333
++weighted,RR,1,1,15,20,334,3333,3333
++weighted,RR,1,1,16,30,334,3333,3333
+diff --git a/docs/validation/rr-seed1-cpu1.log b/docs/validation/rr-seed1-cpu1.log
+new file mode 100644
+index 0000000..c2ce40f
+--- /dev/null
++++ b/docs/validation/rr-seed1-cpu1.log
+@@ -0,0 +1,44 @@
++xv6...
++scheduler: RR
++cpu0: starting
++init: starting sh
++$ schedcheck
++PASS valid stats pointer
++PASS default one ticket (fresh shell)
++PASS set positive tickets
++PASS reject zero tickets
++PASS reject negative tickets
++PASS invalid call preserves tickets
++PASS reject NULL
++PASS reject wrapping pointer
++PASS reject kernel pointer
++PASS reject partial buffer
++PASS reject stack guard page
++PASS priority validation
++PASS child inherits tickets
++PASS child changes do not alter parent
++PASS reaped child absent
++PASS dispatch count recorded
++PASS unused stats slots zeroed
++PASS accept INT_MAX tickets
++PASS 64-bit ticket-total workload completed
++SCHEDCHECK PASS failures=0
++$ ps
++policy=RR (ticks means dispatches)
++PID TICKETS DISPATCHES
++1 1 26
++2 1 23
++8 1 10
++$ lotterytest 1000 1 1 1
++policy=RR duration_ticks=1000 worker_dispatches=1002
++RESULT policy=RR pid=10 tickets=1 dispatches=334 actual_bp=3333 expected_bp=3333
++RESULT policy=RR pid=11 tickets=1 dispatches=334 actual_bp=3333 expected_bp=3333
++RESULT policy=RR pid=12 tickets=1 dispatches=334 actual_bp=3333 expected_bp=3333
++100 basis points = 1 percent; shares exclude controller/shell.
++$ lotterytest 1000 10 20 30
++policy=RR duration_ticks=1000 worker_dispatches=1002
++RESULT policy=RR pid=14 tickets=10 dispatches=334 actual_bp=3333 expected_bp=3333
++RESULT policy=RR pid=15 tickets=20 dispatches=334 actual_bp=3333 expected_bp=3333
++RESULT policy=RR pid=16 tickets=30 dispatches=334 actual_bp=3333 expected_bp=3333
++100 basis points = 1 percent; shares exclude controller/shell.
++$
+diff --git a/kernel.ld b/kernel.ld
+index e24c860..d14b94f 100644
+--- a/kernel.ld
++++ b/kernel.ld
+@@ -17,12 +17,13 @@ SECTIONS
+ 
+ 	PROVIDE(etext = .);	/* Define the 'etext' symbol to this value */
+ 
+-	.rodata : {
++	/* Keep physical load addresses explicit for modern GNU ld. */
++	.rodata : AT(ADDR(.rodata) - 0x80000000) {
+ 		*(.rodata .rodata.* .gnu.linkonce.r.*)
+ 	}
+ 
+ 	/* Include debugging information in kernel memory */
+-	.stab : {
++	.stab : AT(ADDR(.stab) - 0x80000000) {
+ 		PROVIDE(__STAB_BEGIN__ = .);
+ 		*(.stab);
+ 		PROVIDE(__STAB_END__ = .);
+@@ -30,7 +31,7 @@ SECTIONS
+ 				   for this section */
+ 	}
+ 
+-	.stabstr : {
++	.stabstr : AT(ADDR(.stabstr) - 0x80000000) {
+ 		PROVIDE(__STABSTR_BEGIN__ = .);
+ 		*(.stabstr);
+ 		PROVIDE(__STABSTR_END__ = .);
+@@ -50,13 +51,13 @@ SECTIONS
+ 	PROVIDE(data = .);
+ 
+ 	/* The data segment */
+-	.data : {
++	.data : AT(ADDR(.data) - 0x80000000) {
+ 		*(.data)
+ 	}
+ 
+ 	PROVIDE(edata = .);
+ 
+-	.bss : {
++	.bss : AT(ADDR(.bss) - 0x80000000) {
+ 		*(.bss)
+ 	}
+ 
+diff --git a/lottery.c b/lottery.c
+new file mode 100644
+index 0000000..8cbb0cc
+--- /dev/null
++++ b/lottery.c
+@@ -0,0 +1,41 @@
++#include "lottery.h"
++// SplitMix64 by Sebastiano Vigna (public domain / CC0).
++// https://prng.di.unimi.it/splitmix64.c
++// Seed once at boot; serialize subsequent calls with ptable.lock.
++static ticket_total_t state;
++
++void
++lottery_seed(ticket_total_t seed)
++{
++  state = seed;
++}
++
++static ticket_total_t
++next64(void)
++{
++  ticket_total_t z = (state += 0x9e3779b97f4a7c15ULL);
++  z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
++  z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
++  return z ^ (z >> 31);
++}
++
++// Uniform range reduction: reject candidates outside [0, limit).
++// Internal RNG retries produce ONE accepted lottery winner.
++ticket_total_t
++lottery_below(ticket_total_t limit)
++{
++  ticket_total_t mask, value;
++  if(limit == 0)
++    return 0; // Scheduler does not draw when there is no runnable work.
++  mask = limit - 1;
++  mask |= mask >> 1;
++  mask |= mask >> 2;
++  mask |= mask >> 4;
++  mask |= mask >> 8;
++  mask |= mask >> 16;
++  mask |= mask >> 32;
++  do {
++    value = next64() & mask;
++  } while(value >= limit);
++  return value;
++}
+diff --git a/lottery.h b/lottery.h
+new file mode 100644
+index 0000000..df2ca2a
+--- /dev/null
++++ b/lottery.h
+@@ -0,0 +1,7 @@
++#ifndef XV6_LOTTERY_H
++#define XV6_LOTTERY_H
++// 64 * INT_MAX exceeds 32 bits. No 64-bit division is required.
++typedef unsigned long long ticket_total_t;
++void lottery_seed(ticket_total_t seed);
++ticket_total_t lottery_below(ticket_total_t limit);
++#endif
+diff --git a/lotterytest.c b/lotterytest.c
+new file mode 100644
+index 0000000..e4cf05a
+--- /dev/null
++++ b/lotterytest.c
+@@ -0,0 +1,120 @@
++#include "types.h"
++#include "user.h"
++#include "pstat.h"
++#include "schedpolicy.h"
++// Three workers remain CPU-bound throughout the same measurement window.
++static struct pstat before, after;
++static int pid[3];
++static int weights[3] = {10, 20, 30};
++
++static int count(struct pstat *s, int id)
++{
++  int i;
++  for(i = 0; i < NPROC; i++)
++    if(s->inuse[i] && s->pid[i] == id)
++      return s->ticks[i];
++  return -1;
++}
++
++static void cleanup(void)
++{
++  int i;
++  for(i = 0; i < 3; i++)
++    if(pid[i] > 0) kill(pid[i]);
++  while(wait() >= 0) ;
++}
++
++static void fail(void)
++{
++  printf(2, "lotterytest: setup/statistics failed\n");
++  cleanup();
++  exit();
++}
++
++int main(int argc, char **argv)
++{
++  int duration = 1000, ready[2], start[2], i, n, sum = 0;
++  int delta[3], total = 0, expected, actual;
++  char c = 'x';
++  volatile uint work = 1;
++  if(argc != 1 && argc != 2 && argc != 5){
++    printf(2, "usage: lotterytest [timer_ticks [ticketsA ticketsB ticketsC]]\n");
++    exit();
++  }
++  if(argc >= 2) duration = atoi(argv[1]);
++  if(argc == 5)
++    for(i = 0; i < 3; i++) weights[i] = atoi(argv[i+2]);
++  if(duration < 10 || duration > 100000){
++    printf(2, "duration must be 10..100000 timer ticks\n");
++    exit();
++  }
++  for(i = 0; i < 3; i++){
++    if(weights[i] < 1 || weights[i] > 100000
++#if SCHED_POLICY == SCHED_PRIORITY
++       || weights[i] > MAX_PRIORITY
++#endif
++    ){
++      printf(2, "invalid worker weight (priority mode accepts 1..100)\n");
++      exit();
++    }
++    sum += weights[i];
++  }
++  // Controller sleeps during measurement. High weight/priority makes stopping
++  // prompt when it wakes, including under strict priority scheduling.
++  if(settickets(1000000) < 0 || setpriority(MAX_PRIORITY) < 0)
++    fail();
++  if(pipe(ready) < 0 || pipe(start) < 0) fail();
++  for(i = 0; i < 3; i++){
++    pid[i] = fork();
++    if(pid[i] < 0) fail();
++    if(pid[i] == 0){
++      close(ready[0]); close(start[1]);
++      if(settickets(weights[i]) < 0) exit();
++#if SCHED_POLICY == SCHED_PRIORITY
++      if(setpriority(weights[i]) < 0) exit();
++#endif
++      if(write(ready[1], &c, 1) != 1) exit();
++      close(ready[1]);
++      if(read(start[0], &c, 1) != 1) exit();
++      close(start[0]);
++      for(;;) work = work * 1664525U + 1013904223U;
++    }
++  }
++  close(ready[1]); close(start[0]);
++  for(i = 0; i < 3; i++)
++    if(read(ready[0], &c, 1) != 1) fail();
++  close(ready[0]);
++  sleep(5); // Allow all children to block at the start gate.
++  if(getpinfo(&before) < 0) fail();
++  for(i = 0; i < 3; i++)
++    if(write(start[1], &c, 1) != 1) fail();
++  close(start[1]);
++  sleep(duration);
++  if(getpinfo(&after) < 0) fail();
++  for(i = 0; i < 3; i++){
++    n = count(&before, pid[i]);
++    if(n < 0 || count(&after, pid[i]) < n) fail();
++    delta[i] = count(&after, pid[i]) - n;
++    total += delta[i];
++  }
++  cleanup();
++  if(total == 0) fail();
++  printf(1, "policy=" SCHED_NAME " duration_ticks=%d worker_dispatches=%d\n", duration, total);
++  for(i = 0; i < 3; i++){
++#if SCHED_POLICY == SCHED_LOTTERY
++    expected = weights[i] * 10000 / sum;
++#elif SCHED_POLICY == SCHED_RR
++    expected = 10000 / 3;
++#else
++    int j, max = 0, ties = 0;
++    for(j = 0; j < 3; j++) if(weights[j] > max) max = weights[j];
++    for(j = 0; j < 3; j++) if(weights[j] == max) ties++;
++    expected = weights[i] == max ? 10000 / ties : 0;
++#endif
++    actual = delta[i] * 10000 / total;
++    printf(1, "RESULT policy=" SCHED_NAME " pid=%d tickets=%d dispatches=%d actual_bp=%d expected_bp=%d\n",
++           pid[i], weights[i], delta[i], actual, expected);
++  }
++  printf(1, "100 basis points = 1 percent; shares exclude controller/shell.\n");
++  exit();
++}
+diff --git a/proc.c b/proc.c
+index bcdbfea..f34b3e5 100644
+--- a/proc.c
++++ b/proc.c
+@@ -6,6 +6,9 @@
+ #include "x86.h"
+ #include "proc.h"
+ #include "spinlock.h"
++#include "pstat.h"
++#include "schedpolicy.h"
++#include "lottery.h"
+ 
+ struct {
+   struct spinlock lock;
+@@ -24,6 +27,8 @@ void
+ pinit(void)
+ {
+   initlock(&ptable.lock, "ptable");
++  lottery_seed(LOTTERY_SEED);
++  cprintf("scheduler: " SCHED_NAME "\n");
+ }
+ 
+ //PAGEBREAK: 32
+@@ -47,6 +52,9 @@ allocproc(void)
+ found:
+   p->state = EMBRYO;
+   p->pid = nextpid++;
++  p->tickets = DEFAULT_TICKETS;
++  p->sched_count = 0;
++  p->priority = DEFAULT_PRIORITY;
+   release(&ptable.lock);
+ 
+   // Allocate kernel stack.
+@@ -155,8 +163,13 @@ fork(void)
+   np->cwd = idup(proc->cwd);
+  
+   pid = np->pid;
+-  np->state = RUNNABLE;
+   safestrcpy(np->name, proc->name, sizeof(proc->name));
++  // Publish only after inherited settings are initialized.
++  acquire(&ptable.lock);
++  np->tickets = proc->tickets;
++  np->priority = proc->priority;
++  np->state = RUNNABLE;
++  release(&ptable.lock);
+   return pid;
+ }
+ 
+@@ -254,37 +267,125 @@ wait(void)
+ //  - swtch to start running that process
+ //  - eventually that process transfers control
+ //      via swtch back to the scheduler.
++// Enter and return with ptable.lock held, as required by xv6's swtch path.
++static void
++runproc(struct proc *p)
++{
++  proc = p;
++  switchuvm(p);
++  p->state = RUNNING;
++  if(p->sched_count < 0x7fffffff)
++    p->sched_count++;
++  swtch(&cpu->scheduler, proc->context);
++  switchkvm();
++  proc = 0;
++}
++
+ void
+ scheduler(void)
+ {
+   struct proc *p;
+-
++#if SCHED_POLICY == SCHED_LOTTERY
++  ticket_total_t total, winner;
++#elif SCHED_POLICY == SCHED_PRIORITY
++  // Per-priority cursors prevent higher-priority wakeups from resetting
++  // rotation among lower-priority peers. All are protected by ptable.lock.
++  static int cursor[MAX_PRIORITY + 1];
++  struct proc *best;
++  int i, highest;
++#endif
+   for(;;){
+-    // Enable interrupts on this processor.
+     sti();
+-
+-    // Loop over process table looking for process to run.
+     acquire(&ptable.lock);
+-    for(p = ptable.proc; p < &ptable.proc[NPROC]; p++){
+-      if(p->state != RUNNABLE)
+-        continue;
+-
+-      // Switch to chosen process.  It is the process's job
+-      // to release ptable.lock and then reacquire it
+-      // before jumping back to us.
+-      proc = p;
+-      switchuvm(p);
+-      p->state = RUNNING;
+-      swtch(&cpu->scheduler, proc->context);
+-      switchkvm();
+-
+-      // Process is done running for now.
+-      // It should have changed its p->state before coming back.
+-      proc = 0;
++#if SCHED_POLICY == SCHED_LOTTERY
++    total = 0;
++    for(p = ptable.proc; p < &ptable.proc[NPROC]; p++)
++      if(p->state == RUNNABLE)
++        total += (ticket_total_t)p->tickets;
++    if(total != 0){
++      winner = lottery_below(total);
++      for(p = ptable.proc; p < &ptable.proc[NPROC]; p++){
++        if(p->state != RUNNABLE)
++          continue;
++        if(winner < (ticket_total_t)p->tickets){
++          runproc(p);
++          break; // Recompute runnable tickets before the next selection.
++        }
++        winner -= (ticket_total_t)p->tickets;
++      }
++    }
++#elif SCHED_POLICY == SCHED_RR
++    // Keep the original rev7 traversal as the baseline.
++    for(p = ptable.proc; p < &ptable.proc[NPROC]; p++)
++      if(p->state == RUNNABLE)
++        runproc(p);
++#else
++    highest = 0;
++    for(p = ptable.proc; p < &ptable.proc[NPROC]; p++)
++      if(p->state == RUNNABLE && p->priority > highest)
++        highest = p->priority;
++    best = 0;
++    if(highest){
++      for(i = 0; i < NPROC; i++){
++        p = &ptable.proc[(cursor[highest] + i) % NPROC];
++        if(p->state == RUNNABLE && p->priority == highest){
++          best = p;
++          break;
++        }
++      }
++    }
++    if(best){
++      cursor[highest] = (best - ptable.proc + 1) % NPROC;
++      runproc(best);
+     }
++#endif
+     release(&ptable.lock);
++  }
++}
+ 
++int
++settickets(int number)
++{
++  if(number < 1)
++    return -1;
++  acquire(&ptable.lock);
++  proc->tickets = number;
++  release(&ptable.lock);
++  return 0;
++}
++
++int
++setpriority(int number)
++{
++  if(number < 1 || number > MAX_PRIORITY)
++    return -1;
++  acquire(&ptable.lock);
++  proc->priority = number;
++  release(&ptable.lock);
++  return 0;
++}
++
++// Snapshot all occupied slots (including sleeping and zombie processes).
++// Copy out after releasing the lock. Unused slots are fully zeroed.
++int
++getpinfo(uint addr)
++{
++  struct pstat snapshot;
++  struct proc *p;
++  int i;
++  memset(&snapshot, 0, sizeof(snapshot));
++  acquire(&ptable.lock);
++  for(i = 0; i < NPROC; i++){
++    p = &ptable.proc[i];
++    if(p->state == UNUSED)
++      continue;
++    snapshot.inuse[i] = 1;
++    snapshot.tickets[i] = p->tickets;
++    snapshot.pid[i] = p->pid;
++    snapshot.ticks[i] = p->sched_count;
+   }
++  release(&ptable.lock);
++  return copyout(proc->pgdir, addr, (char*)&snapshot, sizeof(snapshot));
+ }
+ 
+ // Enter scheduler.  Must hold only ptable.lock
+@@ -446,7 +547,8 @@ procdump(void)
+       state = states[p->state];
+     else
+       state = "???";
+-    cprintf("%d %s %s", p->pid, state, p->name);
++    cprintf("%d %s %s tickets=%d dispatches=%d priority=%d",
++            p->pid, state, p->name, p->tickets, p->sched_count, p->priority);
+     if(p->state == SLEEPING){
+       getcallerpcs((uint*)p->context->ebp+2, pc);
+       for(i=0; i<10 && pc[i] != 0; i++)
+diff --git a/proc.h b/proc.h
+index 6561ad3..c8113d5 100644
+--- a/proc.h
++++ b/proc.h
+@@ -65,6 +65,9 @@ struct proc {
+   int killed;                  // If non-zero, have been killed
+   struct file *ofile[NOFILE];  // Open files
+   struct inode *cwd;           // Current directory
++  int tickets;                 // Positive weight, protected by ptable.lock
++  int sched_count;             // Dispatches; saturates at INT_MAX
++  int priority;                // Comparison mode: higher wins (1..100)
+   char name[16];               // Process name (debugging)
+ };
+ 
+diff --git a/ps.c b/ps.c
+new file mode 100644
+index 0000000..ab353fd
+--- /dev/null
++++ b/ps.c
+@@ -0,0 +1,19 @@
++#include "types.h"
++#include "user.h"
++#include "pstat.h"
++#include "schedpolicy.h"
++static struct pstat st;
++int main(void)
++{
++  int i;
++  if(getpinfo(&st) < 0){
++    printf(2, "ps: getpinfo failed\n");
++    exit();
++  }
++  printf(1, "policy=" SCHED_NAME " (ticks means dispatches)\n");
++  printf(1, "PID TICKETS DISPATCHES\n");
++  for(i = 0; i < NPROC; i++)
++    if(st.inuse[i])
++      printf(1, "%d %d %d\n", st.pid[i], st.tickets[i], st.ticks[i]);
++  exit();
++}
+diff --git a/pstat.h b/pstat.h
+new file mode 100644
+index 0000000..eca7506
+--- /dev/null
++++ b/pstat.h
+@@ -0,0 +1,10 @@
++#ifndef _PSTAT_H_
++#define _PSTAT_H_
++#include "param.h"
++struct pstat {
++  int inuse[NPROC];
++  int tickets[NPROC];
++  int pid[NPROC];
++  int ticks[NPROC]; // Dispatch count, NOT wall-clock timer ticks.
++};
++#endif
+diff --git a/schedcheck.c b/schedcheck.c
+new file mode 100644
+index 0000000..0a8559f
+--- /dev/null
++++ b/schedcheck.c
+@@ -0,0 +1,73 @@
++#include "types.h"
++#include "user.h"
++#include "pstat.h"
++static struct pstat st;
++static int failures;
++
++static void check(int ok, char *what)
++{
++  printf(1, "%s %s\n", ok ? "PASS" : "FAIL", what);
++  if(!ok) failures++;
++}
++static int slot(int id)
++{
++  int i;
++  for(i = 0; i < NPROC; i++) if(st.inuse[i] && st.pid[i] == id) return i;
++  return -1;
++}
++int main(void)
++{
++  int i, j, id, fd[2], child[3], value, bytes;
++  char local;
++  check(getpinfo(&st) == 0, "valid stats pointer");
++  i = slot(getpid());
++  check(i >= 0 && st.tickets[i] == 1, "default one ticket (fresh shell)");
++  check(settickets(23) == 0, "set positive tickets");
++  check(settickets(0) == -1, "reject zero tickets");
++  check(settickets(-5) == -1, "reject negative tickets");
++  getpinfo(&st); i = slot(getpid());
++  check(i >= 0 && st.tickets[i] == 23, "invalid call preserves tickets");
++  check(getpinfo(0) == -1, "reject NULL");
++  check(getpinfo((struct pstat*)0xffffffffU) == -1, "reject wrapping pointer");
++  check(getpinfo((struct pstat*)0x80000000U) == -1, "reject kernel pointer");
++  check(getpinfo((struct pstat*)(sbrk(0)-1)) == -1, "reject partial buffer");
++  check(getpinfo((struct pstat*)(((uint)&local & ~4095U)-4096)) == -1,
++        "reject stack guard page");
++  check(setpriority(0) == -1 && setpriority(101) == -1, "priority validation");
++  if(pipe(fd) < 0){ check(0, "pipe setup"); exit(); }
++  id = fork();
++  if(id == 0){
++    close(fd[0]);
++    getpinfo(&st); i = slot(getpid());
++    value = i >= 0 ? st.tickets[i] : -1;
++    write(fd[1], &value, sizeof(value));
++    settickets(7);
++    close(fd[1]); exit();
++  }
++  close(fd[1]);
++  bytes = read(fd[0], &value, sizeof(value));
++  close(fd[0]);
++  check(id > 0 && bytes == sizeof(value) && value == 23, "child inherits tickets");
++  wait(); getpinfo(&st); i = slot(getpid());
++  check(i >= 0 && st.tickets[i] == 23, "child changes do not alter parent");
++  check(slot(id) == -1, "reaped child absent");
++  check(i >= 0 && st.ticks[i] > 0, "dispatch count recorded");
++  j = 1;
++  for(i = 0; i < NPROC; i++)
++    if(!st.inuse[i] && (st.pid[i] || st.tickets[i] || st.ticks[i])) j = 0;
++  check(j, "unused stats slots zeroed");
++  check(settickets(0x7fffffff) == 0, "accept INT_MAX tickets");
++  // Three CPU-bound children exceed a 32-bit total. Parent retains INT_MAX
++  // so it can wake promptly in lottery mode; all priorities remain equal.
++  for(i = 0; i < 3; i++){
++    child[i] = fork();
++    if(child[i] == 0){ volatile uint x = 1; for(;;) x = x * 3 + 1; }
++  }
++  sleep(20);
++  for(i = 0; i < 3; i++) if(child[i] > 0) kill(child[i]);
++  while(wait() >= 0) ;
++  check(child[0] > 0 && child[1] > 0 && child[2] > 0, "64-bit ticket-total workload completed");
++  settickets(1);
++  printf(1, "SCHEDCHECK %s failures=%d\n", failures ? "FAIL" : "PASS", failures);
++  exit();
++}
+diff --git a/schedpolicy.h b/schedpolicy.h
+new file mode 100644
+index 0000000..15b9a3c
+--- /dev/null
++++ b/schedpolicy.h
+@@ -0,0 +1,24 @@
++#ifndef XV6_SCHEDPOLICY_H
++#define XV6_SCHEDPOLICY_H
++#define SCHED_RR 1
++#define SCHED_LOTTERY 2
++#define SCHED_PRIORITY 3
++#ifndef SCHED_POLICY
++#define SCHED_POLICY SCHED_LOTTERY
++#endif
++#ifndef LOTTERY_SEED
++#define LOTTERY_SEED 1
++#endif
++#define DEFAULT_TICKETS 1
++#define DEFAULT_PRIORITY 1
++#define MAX_PRIORITY 100
++#if SCHED_POLICY == SCHED_LOTTERY
++#define SCHED_NAME "LOTTERY"
++#elif SCHED_POLICY == SCHED_RR
++#define SCHED_NAME "RR"
++#elif SCHED_POLICY == SCHED_PRIORITY
++#define SCHED_NAME "PRIORITY"
++#else
++#error Unknown scheduler policy
++#endif
++#endif
+diff --git a/sh.c b/sh.c
+index 16e325b..94f7896 100644
+--- a/sh.c
++++ b/sh.c
+@@ -54,6 +54,8 @@ void panic(char*);
+ struct cmd *parsecmd(char*);
+ 
+ // Execute cmd.  Never returns.
++void runcmd(struct cmd *cmd) __attribute__((noreturn));
++
+ void
+ runcmd(struct cmd *cmd)
+ {
+diff --git a/syscall.c b/syscall.c
+index 799ebc2..f615193 100644
+--- a/syscall.c
++++ b/syscall.c
+@@ -99,7 +99,16 @@ extern int sys_wait(void);
+ extern int sys_write(void);
+ extern int sys_uptime(void);
+ 
++extern int sys_settickets(void);
++
++extern int sys_getpinfo(void);
++
++extern int sys_setpriority(void);
++
+ static int (*syscalls[])(void) = {
++[SYS_setpriority] sys_setpriority,
++[SYS_getpinfo] sys_getpinfo,
++[SYS_settickets] sys_settickets,
+ [SYS_fork]    sys_fork,
+ [SYS_exit]    sys_exit,
+ [SYS_wait]    sys_wait,
+diff --git a/syscall.h b/syscall.h
+index bc5f356..57618d0 100644
+--- a/syscall.h
++++ b/syscall.h
+@@ -20,3 +20,9 @@
+ #define SYS_link   19
+ #define SYS_mkdir  20
+ #define SYS_close  21
++
++#define SYS_settickets 22
++
++#define SYS_getpinfo 23
++
++#define SYS_setpriority 24
+diff --git a/sysproc.c b/sysproc.c
+index c66339e..71e86c7 100644
+--- a/sysproc.c
++++ b/sysproc.c
+@@ -5,6 +5,7 @@
+ #include "memlayout.h"
+ #include "mmu.h"
+ #include "proc.h"
++#include "pstat.h"
+ 
+ int
+ sys_fork(void)
+@@ -88,3 +89,44 @@ sys_uptime(void)
+   release(&tickslock);
+   return xticks;
+ }
++
++int
++sys_settickets(void)
++{
++  int number;
++  if(argint(0, &number) < 0)
++    return -1;
++  return settickets(number);
++}
++
++int
++sys_setpriority(void)
++{
++  int number;
++  if(argint(0, &number) < 0)
++    return -1;
++  return setpriority(number);
++}
++
++int
++sys_getpinfo(void)
++{
++  int raw;
++  uint addr, page, last;
++  if(argint(0, &raw) < 0)
++    return -1;
++  addr = (uint)raw;
++  // Subtraction prevents overflow in addr + sizeof(struct pstat).
++  if(addr == 0 || proc->sz < sizeof(struct pstat) ||
++     addr > proc->sz - sizeof(struct pstat))
++    return -1;
++  last = PGROUNDDOWN(addr + sizeof(struct pstat) - 1);
++  for(page = PGROUNDDOWN(addr); ; page += PGSIZE){
++    // Reject inaccessible stack guard pages as well as out-of-range pointers.
++    if(uva2ka(proc->pgdir, (char*)page) == 0)
++      return -1;
++    if(page == last)
++      break;
++  }
++  return getpinfo(addr);
++}
+diff --git a/tests/compare.py b/tests/compare.py
+new file mode 100644
+index 0000000..27ab56d
+--- /dev/null
++++ b/tests/compare.py
+@@ -0,0 +1,7 @@
++#!/usr/bin/env python3
++"""Run comparable one-CPU experiments; results go to results/*.csv."""
++import pathlib,subprocess,sys
++root=pathlib.Path(__file__).resolve().parents[1]
++for mode,seed in [('RR',1),('PRIORITY',1),('LOTTERY',1),('LOTTERY',2),('LOTTERY',3)]:
++    subprocess.run([sys.executable,str(root/'tests/run_qemu.py'),'--policy',mode,'--seed',str(seed)],check=True)
++print('All experiments completed. CSV shares use basis points: 100 bp = 1%.')
+diff --git a/tests/rng_test.c b/tests/rng_test.c
+new file mode 100644
+index 0000000..c062911
+--- /dev/null
++++ b/tests/rng_test.c
+@@ -0,0 +1,20 @@
++#include <stdio.h>
++#include <stdlib.h>
++#include "lottery.h"
++static void require(int ok, const char *s) { if(!ok){ fprintf(stderr,"FAIL %s\n",s); exit(1); } }
++int main(void)
++{
++  const ticket_total_t limits[] = {1,2,3,60,2147483647ULL,137438953408ULL};
++  unsigned long bins[3] = {0,0,0};
++  unsigned i,j;
++  lottery_seed(1);
++  for(i=0;i<sizeof(limits)/sizeof(limits[0]);i++)
++    for(j=0;j<100000;j++) require(lottery_below(limits[i]) < limits[i], "range");
++  lottery_seed(1);
++  for(i=0;i<600000;i++) bins[lottery_below(3)]++;
++  for(i=0;i<3;i++) require(bins[i]>196000 && bins[i]<204000, "three-bin distribution");
++  lottery_seed(42); ticket_total_t first=lottery_below(137438953408ULL);
++  lottery_seed(42); require(first==lottery_below(137438953408ULL), "seed reproducibility");
++  printf("HOST RNG PASS bins=%lu,%lu,%lu\n",bins[0],bins[1],bins[2]);
++  return 0;
++}
+diff --git a/tests/run_qemu.py b/tests/run_qemu.py
+new file mode 100644
+index 0000000..a9f9002
+--- /dev/null
++++ b/tests/run_qemu.py
+@@ -0,0 +1,71 @@
++#!/usr/bin/env python3
++"""Build, boot, validate APIs, and measure three CPU-bound workers.
++Uses only Python's standard library. This is NOT the course's MP2 suite.
++"""
++import argparse, csv, os, pathlib, re, selectors, shlex, subprocess, time
++ROOT = pathlib.Path(__file__).resolve().parents[1]
++p = argparse.ArgumentParser()
++p.add_argument('--policy', choices=['LOTTERY','RR','PRIORITY'], default='LOTTERY')
++p.add_argument('--seed', type=int, default=1)
++p.add_argument('--ticks', type=int, default=1000)
++p.add_argument('--cpus', type=int, default=1)
++a = p.parse_args()
++if a.ticks < 200 or a.ticks > 100000: p.error('--ticks must be 200..100000')
++if not 0 <= a.seed < 2**64: p.error('--seed must fit an unsigned 64-bit integer')
++if not 1 <= a.cpus <= 8: p.error('--cpus must be 1..8')
++results = ROOT / 'results'; results.mkdir(exist_ok=True)
++stem = f'{a.policy.lower()}-seed{a.seed}-cpu{a.cpus}'
++with (results / (stem+'-build.log')).open('w') as log:
++    subprocess.run(['make','-j2',f'SCHED={a.policy}',f'SEED={a.seed}','xv6.img'],cwd=ROOT,stdout=log,stderr=subprocess.STDOUT,check=True)
++cmd = shlex.split(os.environ.get('QEMU','qemu-system-i386')) + [
++    '-display','none','-monitor','none','-serial','stdio','-no-reboot','-nic','none',
++    '-smp',str(a.cpus),'-m','512',
++    '-drive','file=xv6.img,index=0,media=disk,format=raw',
++    '-drive','file=fs.img,index=1,media=disk,format=raw']
++q = subprocess.Popen(cmd,cwd=ROOT,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.STDOUT)
++sel = selectors.DefaultSelector(); sel.register(q.stdout,selectors.EVENT_READ)
++log = (results / (stem+'.log')).open('wb')
++rows = []
++def until_prompt(timeout=60):
++    data = b''; deadline = time.monotonic()+timeout
++    while time.monotonic()<deadline:
++        for key,_ in sel.select(min(1,max(0,deadline-time.monotonic()))):
++            chunk = os.read(key.fd,8192)
++            if not chunk: raise RuntimeError('QEMU exited: '+data.decode(errors='replace'))
++            log.write(chunk); log.flush(); data += chunk
++            if b'panic:' in data: raise RuntimeError(data.decode(errors='replace'))
++            if data.endswith(b'$ '): return data.decode(errors='replace')
++    raise TimeoutError(data.decode(errors='replace'))
++def command(s,timeout=60):
++    q.stdin.write((s+'\n').encode()); q.stdin.flush()
++    return until_prompt(timeout)
++try:
++    boot=until_prompt()
++    assert f'scheduler: {a.policy}' in boot, boot
++    out=command('schedcheck')
++    assert 'SCHEDCHECK PASS failures=0' in out and '\nFAIL ' not in out, out
++    print(f'{stem}: syscall/inheritance/overflow checks PASS',flush=True)
++    out=command('ps'); assert 'DISPATCHES' in out,out
++    for scenario,weights in [('equal',(1,1,1)),('weighted',(10,20,30))]:
++        out=command('lotterytest '+str(a.ticks)+' '+' '.join(map(str,weights)), max(60,a.ticks/10))
++        found=re.findall(r'RESULT policy=(\w+) pid=(\d+) tickets=(\d+) dispatches=(\d+) actual_bp=(\d+) expected_bp=(\d+)',out)
++        assert len(found)==3,out
++        for policy,pid,tickets,dispatches,actual,expected in found:
++            row=dict(scenario=scenario,policy=policy,seed=a.seed,cpus=a.cpus,pid=int(pid),tickets=int(tickets),dispatches=int(dispatches),actual_bp=int(actual),expected_bp=int(expected))
++            rows.append(row)
++            # Single-core statistical check: broad tolerance avoids treating
++            # normal short-run randomness as a deterministic failure.
++            if a.cpus==1:
++                tolerance=1000 if a.ticks<1000 else 700
++                assert abs(row['actual_bp']-row['expected_bp'])<=tolerance,out
++        assert sum(int(x[3]) for x in found)>0,out
++        print(f'{stem} {scenario}: '+', '.join(f'{x[4]} bp' for x in found),flush=True)
++    # Multicore runs verify liveness/APIs, not single-CPU proportionality.
++    with (results/(stem+'.csv')).open('w',newline='') as f:
++        w=csv.DictWriter(f,fieldnames=list(rows[0]));w.writeheader();w.writerows(rows)
++    print('QEMU CHECK PASS',flush=True)
++finally:
++    q.terminate()
++    try: q.wait(timeout=5)
++    except subprocess.TimeoutExpired: q.kill();q.wait()
++    log.close();sel.close()
+diff --git a/user.h b/user.h
+index 9e26cf1..cba610c 100644
+--- a/user.h
++++ b/user.h
+@@ -1,4 +1,8 @@
+ struct stat;
++struct pstat;
++int settickets(int);
++int getpinfo(struct pstat*);
++int setpriority(int);
+ 
+ // system calls
+ int fork(void);
+diff --git a/usys.S b/usys.S
+index 8bfd8a1..54bd013 100644
+--- a/usys.S
++++ b/usys.S
+@@ -29,3 +29,9 @@ SYSCALL(getpid)
+ SYSCALL(sbrk)
+ SYSCALL(sleep)
+ SYSCALL(uptime)
++
++SYSCALL(settickets)
++
++SYSCALL(getpinfo)
++
++SYSCALL(setpriority)

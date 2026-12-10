@@ -1,0 +1,44 @@
+xv6...
+scheduler: RR
+cpu0: starting
+init: starting sh
+$ schedcheck
+PASS valid stats pointer
+PASS default one ticket (fresh shell)
+PASS set positive tickets
+PASS reject zero tickets
+PASS reject negative tickets
+PASS invalid call preserves tickets
+PASS reject NULL
+PASS reject wrapping pointer
+PASS reject kernel pointer
+PASS reject partial buffer
+PASS reject stack guard page
+PASS priority validation
+PASS child inherits tickets
+PASS child changes do not alter parent
+PASS reaped child absent
+PASS dispatch count recorded
+PASS unused stats slots zeroed
+PASS accept INT_MAX tickets
+PASS 64-bit ticket-total workload completed
+SCHEDCHECK PASS failures=0
+$ ps
+policy=RR (ticks means dispatches)
+PID TICKETS DISPATCHES
+1 1 26
+2 1 23
+8 1 10
+$ lotterytest 1000 1 1 1
+policy=RR duration_ticks=1000 worker_dispatches=1002
+RESULT policy=RR pid=10 tickets=1 dispatches=334 actual_bp=3333 expected_bp=3333
+RESULT policy=RR pid=11 tickets=1 dispatches=334 actual_bp=3333 expected_bp=3333
+RESULT policy=RR pid=12 tickets=1 dispatches=334 actual_bp=3333 expected_bp=3333
+100 basis points = 1 percent; shares exclude controller/shell.
+$ lotterytest 1000 10 20 30
+policy=RR duration_ticks=1000 worker_dispatches=1002
+RESULT policy=RR pid=14 tickets=10 dispatches=334 actual_bp=3333 expected_bp=3333
+RESULT policy=RR pid=15 tickets=20 dispatches=334 actual_bp=3333 expected_bp=3333
+RESULT policy=RR pid=16 tickets=30 dispatches=334 actual_bp=3333 expected_bp=3333
+100 basis points = 1 percent; shares exclude controller/shell.
+$
